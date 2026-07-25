@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Grok — auto-retry "Make video" on moderated content
 // @namespace    https://github.com/kerslakechris/php-tool
-// @version      1.0.0
-// @description  Watches the Grok chat UI for "content moderated" notices and re-presses the Make video button, with cooldown + retry caps so it can never loop forever.
+// @version      1.1.0
+// @description  Watches the Grok chat UI for "content moderated" notices, restores the prompt Grok wipes out, and re-presses the Make video button — with cooldown + retry caps so it can never loop forever.
 // @author       kerslakechris
 // @match        https://grok.com/*
 // @match        https://*.grok.com/*
@@ -32,6 +32,16 @@
     cooldownMs: 3000,
     // Wait this long after spotting the notice before clicking (lets the UI settle).
     settleMs: 600,
+    // Put the moderated prompt back in the composer before retrying — Grok
+    // reverts the box to an earlier prompt when a generation is refused.
+    restorePrompt: true,
+    // Pause after rewriting the composer so the editor state settles.
+    restoreDelayMs: 250,
+    // How often the composer is sampled to keep track of the last prompt.
+    pollMs: 300,
+    // The Grok composer (a ProseMirror contenteditable).
+    composerSelector:
+      '[data-testid="chat-input"] [contenteditable="true"], .ProseMirror[contenteditable="true"], [role="textbox"][contenteditable="true"]',
     // Give up after this many clicks inside retryWindowMs.
     maxRetries: 5,
     retryWindowMs: 90000,
@@ -59,6 +69,10 @@
     pending: null, // setTimeout handle for the settle delay
     seen: new WeakSet(), // notice elements already acted on
     trippedNotified: false,
+    composerText: '', // last sampled composer contents
+    submittedPrompt: '', // what was in the box when it was last sent
+    lastNonEmptyPrompt: '', // fallback if no send has been observed yet
+    restoring: false, // true while we rewrite the composer ourselves
   };
 
   const log = (...args) => {
@@ -180,6 +194,89 @@
     btn.click();
   }
 
+  /* ------------------------------------------------------------------ *
+   * Composer tracking — Grok reverts the box to an older prompt when a
+   * generation is refused, so we keep our own copy of what was sent.
+   * ------------------------------------------------------------------ */
+  function findComposer() {
+    const nodes = Array.from(document.querySelectorAll(CONFIG.composerSelector)).filter(isVisible);
+    return nodes[nodes.length - 1] || null;
+  }
+
+  function readComposer(el) {
+    return ((el && (el.innerText || el.textContent)) || '').replace(/\u00a0/g, ' ').trim();
+  }
+
+  function trackComposer() {
+    if (state.restoring) return;
+    const el = findComposer();
+    if (!el) return;
+    const text = readComposer(el);
+    const previous = state.composerText;
+    state.composerText = text;
+    if (text) {
+      state.lastNonEmptyPrompt = text;
+    } else if (previous) {
+      // non-empty -> empty: the prompt just went out. This is the text we want
+      // back if it comes back moderated.
+      state.submittedPrompt = previous;
+      log('captured submitted prompt', previous);
+    }
+  }
+
+  function savedPrompt() {
+    return state.submittedPrompt || state.lastNonEmptyPrompt || '';
+  }
+
+  // Writes text into the ProseMirror editor. execCommand keeps the editor's
+  // own state in sync; the DOM rewrite is a fallback for when it refuses.
+  function restoreComposer(text) {
+    const el = findComposer();
+    if (!el || !text) return false;
+    if (readComposer(el) === text) return false; // already correct
+
+    state.restoring = true;
+    try {
+      el.focus({ preventScroll: true });
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+
+      let ok = false;
+      try {
+        ok = document.execCommand('insertText', false, text);
+      } catch (err) {
+        log('execCommand insertText threw', err);
+      }
+
+      if (!ok || readComposer(el) !== text) {
+        el.innerHTML = '';
+        for (const line of text.split('\n')) {
+          const p = document.createElement('p');
+          if (line) p.textContent = line;
+          else p.appendChild(document.createElement('br'));
+          el.appendChild(p);
+        }
+        el.dispatchEvent(
+          new InputEvent('input', {
+            bubbles: true,
+            composed: true,
+            inputType: 'insertText',
+            data: text,
+          })
+        );
+      }
+
+      state.composerText = readComposer(el);
+      log('restored prompt', state.composerText);
+      return true;
+    } finally {
+      state.restoring = false;
+    }
+  }
+
   function recentAttempts(now) {
     state.attempts = state.attempts.filter((t) => now - t < CONFIG.retryWindowMs);
     return state.attempts.length;
@@ -203,26 +300,50 @@
       return;
     }
 
+    // Snapshot now: by the time the delay is up, the app may have already
+    // reverted the composer to an older prompt.
+    const prompt = CONFIG.restorePrompt ? savedPrompt() : '';
     const wait = Math.max(CONFIG.settleMs, CONFIG.cooldownMs - (now - state.lastClickAt));
-    state.pending = setTimeout(() => {
-      state.pending = null;
-      if (!enabled) return;
 
-      const btn = findMakeVideoButton(noticeEl);
-      if (!btn) {
+    state.pending = setTimeout(() => {
+      if (!enabled) {
+        state.pending = null;
+        return;
+      }
+
+      if (!findMakeVideoButton(noticeEl)) {
+        state.pending = null;
         log('moderation notice seen but no Make video button available');
         toast('Content moderated — no "Make video" button found to retry.');
         return;
       }
 
-      state.lastClickAt = Date.now();
-      state.attempts.push(state.lastClickAt);
-      state.trippedNotified = false;
-      pressButton(btn);
+      const restored = prompt ? restoreComposer(prompt) : false;
 
-      const n = state.attempts.length;
-      log('pressed Make video', { attempt: n, notice: noticeEl });
-      toast(`Content moderated — pressed Make video (retry ${n}/${CONFIG.maxRetries}).`);
+      state.pending = setTimeout(() => {
+        state.pending = null;
+        if (!enabled) return;
+
+        // Re-resolve: restoring the text can re-render the button.
+        const btn = findMakeVideoButton(noticeEl);
+        if (!btn) {
+          log('Make video button vanished after restoring the prompt');
+          toast('Content moderated — no "Make video" button found to retry.');
+          return;
+        }
+
+        state.lastClickAt = Date.now();
+        state.attempts.push(state.lastClickAt);
+        state.trippedNotified = false;
+        pressButton(btn);
+
+        const n = state.attempts.length;
+        log('pressed Make video', { attempt: n, restored, prompt, notice: noticeEl });
+        toast(
+          `Content moderated — ${restored ? 'prompt restored, ' : ''}pressed Make video ` +
+            `(retry ${n}/${CONFIG.maxRetries}).`
+        );
+      }, restored ? CONFIG.restoreDelayMs : 0);
     }, wait);
   }
 
@@ -276,6 +397,8 @@
       characterData: true,
     });
     scan(document.body);
+    trackComposer();
+    setInterval(trackComposer, CONFIG.pollMs);
     log('watching', location.href);
   }
 
@@ -287,6 +410,14 @@
       enabled = !enabled;
       gmSet(STORE_KEY, enabled);
       toast(`Auto-retry ${enabled ? 'enabled' : 'disabled'}.`);
+    });
+    GM_registerMenuCommand('Put the last prompt back in the box', () => {
+      const prompt = savedPrompt();
+      if (!prompt) {
+        toast('No prompt saved yet.');
+        return;
+      }
+      toast(restoreComposer(prompt) ? 'Prompt restored.' : 'Prompt is already in the box.');
     });
     GM_registerMenuCommand('Reset auto-retry counter', () => {
       state.attempts = [];
